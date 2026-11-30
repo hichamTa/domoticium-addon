@@ -6187,7 +6187,16 @@ def _configure_zlinky_tic_polling(ieee: str) -> dict:
     plusieurs utilisateurs tiers, cf. recherche faite avant ce fix) — demandé
     UNE FOIS via l'API Z2M dédiée (bridge/request/device/options, DISTINCTE de
     device/reporting/configure), au tout premier appairage de CE module
-    précis, sans aucune action manuelle de l'installateur ni du client."""
+    précis, sans aucune action manuelle de l'installateur ni du client.
+
+    ⚠️ Corrigé le 2026-11-30 (diagnostic sur logs Z2M bruts + code du
+    convertisseur zhc 26.125.0) : ce poll ne lit QUE les attributs absents des
+    `configured_reportings` de Z2M (DATE, SMAXSN-1, registre de statut…),
+    JAMAIS EAST/SINSTS/CCASN/URMS1/IRMS1, qui sont « reportables ». Il n'a donc
+    jamais réparé l'index : il a seulement fait avancer `current_date`, ce qui
+    avait fait croire à un correctif fonctionnel le 11/11. Le vrai correctif des
+    mesures reportables est _zlinky_direct_read_loop() ci-dessous. Ce poll de
+    60 s reste utile pour les attributs en lecture seule."""
     if not _local_client:
         return {"error": "Mosquitto local non connecté"}
     ev = threading.Event()
@@ -6217,6 +6226,96 @@ def _configure_zlinky_tic_polling_logged(ieee: str) -> None:
         log(f"[zlinky-tic] ✓ measurement_poll_interval=60s configuré pour {ieee}")
     else:
         warn(f"[zlinky-tic] échec configuration polling pour {ieee} : {result}")
+
+
+# (2026-11-30) Lecture directe des mesures « reportables » du ZLinky_TIC — cf.
+# _zlinky_direct_read_loop(). 60 s = l'intervalle minimum des rapports que Z2M
+# configure lui-même sur ce module (configure() de lixee.ts, repInterval.MINUTE) :
+# même finesse que des rapports qui fonctionneraient. Lots de 2 attributs = le
+# `measurement_poll_chunk` par défaut de Z2M (au-delà, le module peut refuser la
+# lecture, cf. description de cette option dans le convertisseur).
+ZLINKY_DIRECT_READ_SECONDS = 60
+_ZLINKY_READ_CHUNK = 2
+_zlinky_read_announced: set[str] = set()
+
+
+def _zlinky_reported_attrs(device: dict) -> dict[str, list[str]]:
+    """Attributs que Z2M croit « reportés » pour ce ZLinky (configured_reportings
+    de l'endpoint 1 dans zigbee2mqtt/bridge/devices), groupés par cluster. Ce sont
+    EXACTEMENT ceux que le poll Z2M exclut (lixee.ts, poll() : filtre
+    `!endpoint.configuredReportings.some(...)`) — générique quel que soit le
+    tarif/mode/nombre de phases du compteur, rien n'est codé en dur."""
+    endpoint = (device.get("endpoints") or {}).get("1") or {}
+    by_cluster: dict[str, list[str]] = {}
+    for rep in endpoint.get("configured_reportings") or []:
+        cluster, attr = rep.get("cluster"), rep.get("attribute")
+        if not isinstance(cluster, str) or not isinstance(attr, str):
+            continue
+        # Nom générique "attrN" = attribut inconnu de herdsman → illisible par nom.
+        if attr.startswith("attr") and attr[4:].isdigit():
+            continue
+        attrs = by_cluster.setdefault(cluster, [])
+        if attr not in attrs:
+            attrs.append(attr)
+    return by_cluster
+
+
+def _zlinky_direct_read_loop():
+    """Bug réel trouvé en conditions réelles (site de test, 2026-11-30, diagnostic
+    sur logs Z2M bruts, rien deviné) : le ZLinky_TIC (firmware v17) n'envoie
+    AUCUN rapport Zigbee alors que ses rapports sont bien configurés côté module
+    (lu par bridge/request/device/reporting/read : statut OK, 60–900 s). Z2M les
+    croit donc reçus et ne relit jamais EAST/SINSTS/CCASN/URMS1… → index figé
+    20 jours (15036,41 kWh) alors que le module avait la vraie valeur en mémoire
+    (15162,40 kWh lu directement). « Reconfigurer » échoue (bind TABLE_FULL :
+    table de liaisons du module pleine), et des rapports instables sur ce
+    firmware sont signalés ailleurs (Koenkk/zigbee2mqtt#29452,
+    fairecasoimeme/Zlinky_TIC#376 et #386).
+
+    Les LECTURES, elles, fonctionnent sans faille depuis l'appairage : on lit donc
+    nous-mêmes, toutes les 60 s, les attributs que Z2M croit reportés, via le
+    convertisseur générique `read` de Z2M (zigbee2mqtt/{ieee}/set, disponible pour
+    tout device — zhc prepareDefinition). La réponse passe par les convertisseurs
+    normaux du ZLinky → état Z2M → entités HA, comme un rapport. Aucune liaison ni
+    configuration n'est touchée sur le module ; si ses rapports refonctionnent un
+    jour, ces lectures sont simplement redondantes. Tous sites, tout ZLinky."""
+    while True:
+        time.sleep(ZLINKY_DIRECT_READ_SECONDS)
+        try:
+            client = _local_client
+            if not client or not client.is_connected():
+                continue
+            for device in list(_last_z2m_devices_list):
+                definition = device.get("definition") or {}
+                if definition.get("vendor") != "LiXee" or definition.get("model") != "ZLinky_TIC":
+                    continue
+                if not device.get("interview_completed") or device.get("disabled"):
+                    continue
+                ieee = device.get("ieee_address")
+                attrs = _zlinky_reported_attrs(device)
+                if not ieee or not attrs:
+                    continue  # rien de « reporté » → le poll Z2M lit déjà tout
+                if ieee not in _zlinky_read_announced:
+                    _zlinky_read_announced.add(ieee)
+                    names = ", ".join(f"{c}.{a}" for c, lst in attrs.items() for a in lst)
+                    log(f"[zlinky-tic] lecture directe toutes les {ZLINKY_DIRECT_READ_SECONDS}s pour {ieee} : {names}")
+                for cluster, lst in attrs.items():
+                    for i in range(0, len(lst), _ZLINKY_READ_CHUNK):
+                        # manufacturerCode null : exactement comme configure()/poll() de
+                        # lixee.ts, qui lisent toujours ce module ainsi (y compris le
+                        # cluster privé liXeePrivate, déclaré avec le code NXP par zhc).
+                        client.publish(
+                            f"zigbee2mqtt/{ieee}/set",
+                            json.dumps({"read": {
+                                "cluster": cluster,
+                                "attributes": lst[i:i + _ZLINKY_READ_CHUNK],
+                                "options": {"manufacturerCode": None},
+                            }}),
+                            qos=0,
+                        )
+                        time.sleep(1)  # étale les lectures, ne sature pas le module
+        except Exception as exc:
+            warn(f"[zlinky-tic] lecture directe : {exc}")
 
 
 # node_id Matter commissionnés explicitement via "Ajouter un équipement" (cf.
@@ -8883,7 +8982,9 @@ def _sync_zigbee_devices_direct(devices_list) -> bool:
             # défaut, cf. _configure_zlinky_tic_polling) — hors du mécanisme
             # _boost_device_reporting ci-dessus (reporting Zigbee standard,
             # jamais applicable ici). Une seule fois par ieee, même logique
-            # d'idempotence que _boosted_ieees.
+            # d'idempotence que _boosted_ieees. Les mesures « reportables »
+            # (EAST, SINSTS…) ne sont PAS couvertes par ce poll : elles sont
+            # relues par _zlinky_direct_read_loop() (cf. sa docstring).
             if (ieee not in _tic_poll_configured
                     and definition.get("vendor") == "LiXee"
                     and definition.get("model") == "ZLinky_TIC"):
@@ -11914,6 +12015,8 @@ def run_bridge():
     threading.Thread(target=_ha_sync_loop,   daemon=True).start()
     threading.Thread(target=_alarmo_calendar_loop, daemon=True).start()
     threading.Thread(target=run_local_bridge, daemon=True).start()
+    # Compteur Linky (ZLinky_TIC) : relit lui-même les mesures que le module ne rapporte pas
+    threading.Thread(target=_zlinky_direct_read_loop, daemon=True, name="zlinky-read").start()
     # Bridge HA WebSocket → Supabase (ingest) : seul canal d'état, remplace EMQX
     threading.Thread(target=run_ha_ws_bridge, daemon=True).start()
     threading.Thread(target=_run_alerts_engine,      daemon=True).start()
