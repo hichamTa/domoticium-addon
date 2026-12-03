@@ -6591,7 +6591,12 @@ def call_heartbeat_api():
 # rattrapé par le suivant ou par la relève de sécurité périodique côté client).
 _SSE_MAX_SUBSCRIBERS = 8
 _SSE_FAST_MIN_INTERVAL_S = 0.25
-_SSE_SLOW_MIN_INTERVAL_S = 4.0
+# (2026-12-03, choix d'Hicham) 4 s → 30 s : sur le site de test, il y avait presque toujours
+# une mesure qui bougeait (prises, compteur Linky relu chaque minute…), donc l'accueil relisait
+# tout (équipements, alertes, alarme…) toutes les 4 s, soit ~5 appels à l'add-on à chaque fois
+# (≈ 15 relectures par minute tant qu'un écran est ouvert). Les mesures s'affichent désormais avec
+# au plus 30 s de retard ; les changements d'état (voie fast) restent instantanés.
+_SSE_SLOW_MIN_INTERVAL_S = 30.0
 _SSE_KEEPALIVE_S = 15.0
 _SSE_IGNORED_DOMAINS = frozenset({
     "sun", "weather", "update", "person", "zone", "persistent_notification",
